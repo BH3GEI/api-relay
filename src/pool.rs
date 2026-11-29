@@ -79,11 +79,14 @@ pub struct Use {
     /// Try keys set aside (spent or refused) when nothing else is left. A model group says no,
     /// so it moves straight on to its next model.
     pub last_resort: bool,
+    /// Try a key that couldn't be reached again, within the wait, rather than give up on it at
+    /// once. A model group says yes: a network blip isn't a reason to move to its next model.
+    pub retry_unreachable: bool,
 }
 
 impl Use {
     /// No cap, and every key as a last resort: model lists, files.
-    pub const ANY: Use = Use { per_key: 0, last_resort: true };
+    pub const ANY: Use = Use { per_key: 0, last_resort: true, retry_unreachable: false };
 }
 
 /// Every key was tried and none could serve the request.
@@ -93,7 +96,8 @@ pub struct Exhausted {
     pub last_status: Option<u16>,
     /// Why no upstream answer was waited for, when that's the reason
     pub local: Option<Local>,
-    /// Gave up only for lack of time: some key could serve, but stayed busy or at its cap
+    /// Some key was busy or at its cap during the request: the provider is saturated, not out
+    /// of keys (a key that only couldn't be reached, the whole wait, doesn't count)
     pub busy: bool,
 }
 
@@ -235,13 +239,15 @@ impl KeyPool {
         // Keys the upstream called busy, waiting until `busy_at` to be tried again
         let mut waiting: Vec<String> = Vec::new();
         let mut busy_at = started;
-        // Some key was busy until it ran out of time, so the provider could have served
-        let mut had_busy = false;
+        // Some key was busy or at its cap at some point, so the provider could have served: the
+        // request then waits for it and, out of time, says so, rather than look elsewhere
+        let mut saw_busy = false;
         loop {
             let mut busy = Vec::new();
             let mut full = Vec::new();
             for key in &to_try {
                 let Some(slot) = self.take_slot(key, how.per_key) else {
+                    saw_busy = true;
                     full.push(key.clone());
                     continue;
                 };
@@ -258,6 +264,10 @@ impl KeyPool {
                         eprintln!("key …{}: request failed ({e:?}), cooling 10s", tail(key));
                         self.record(key, "network error".into(), false);
                         self.cool(key, Duration::from_secs(10), false);
+                        if how.retry_unreachable {
+                            // Tried again like a busy key; only a whole wait of these gives up on it
+                            busy.push(key.clone());
+                        }
                         continue;
                     }
                 };
@@ -283,6 +293,7 @@ impl KeyPool {
                 eprintln!("key …{}: upstream {status} ({failure:?}), cooling {}s", tail(key), dur.as_secs());
                 self.cool(key, dur, matches!(failure, Failure::OutOfQuota | Failure::Refused));
                 if failure == Failure::Busy {
+                    saw_busy = true;
                     busy.push(key.clone());
                 }
                 last_status = Some(status);
@@ -296,20 +307,18 @@ impl KeyPool {
                 busy_at = Instant::now() + Duration::from_secs(busy_rounds.min(5) as u64);
                 waiting.extend(busy);
             }
-            // Out of time for busy keys: they still count as keys that could have served
-            let busy_too_long = !waiting.is_empty() && busy_at > started + self.waits.busy;
-            if busy_too_long {
+            // Out of time for busy (or unreachable) keys
+            if !waiting.is_empty() && busy_at > started + self.waits.busy {
                 waiting.clear();
-                had_busy = true;
             }
             let deadline = started + self.waits.total;
             if waiting.is_empty() && full.is_empty() {
-                return Err(Exhausted { last_status, local: None, busy: had_busy });
+                return Err(Exhausted { last_status, local: None, busy: saw_busy });
             }
             let now = Instant::now();
             if now >= deadline {
                 let local = (last_status.is_none() && !full.is_empty()).then_some(Local::AllKeysFull);
-                return Err(Exhausted { last_status, local, busy: true });
+                return Err(Exhausted { last_status, local, busy: saw_busy });
             }
             let wake = if waiting.is_empty() { deadline } else { busy_at.min(deadline) };
             if full.is_empty() {

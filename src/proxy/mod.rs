@@ -215,7 +215,7 @@ async fn try_model(state: &AppState, user: &User, headers: &HeaderMap, body: &Va
     };
     let first = attempts.len();
     // A group moves on to its next model rather than try keys that are spent or refused
-    let how = pool::Use { per_key: provider.key_concurrency.max(0) as usize, last_resort: group.is_none() };
+    let how = pool::Use { per_key: provider.key_concurrency.max(0) as usize, last_resort: group.is_none(), retry_unreachable: group.is_some() };
     let sent = state.keys.send(keys, how, attempts, |key| {
         let mut req = state.http_client.post(&url)
             .header("Content-Type", "application/json")

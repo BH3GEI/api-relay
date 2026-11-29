@@ -534,6 +534,59 @@ async fn the_saved_model_list_serves_at_once_while_an_upstream_hangs() {
     assert!(started.elapsed() < std::time::Duration::from_secs(1), "no wait for the hanging refresh");
 }
 
+/// A provider at `base` (no models listed there) offering `m1`, with one key.
+async fn far_provider(r: &Relay, name: &str, base: &str) {
+    let p = r.admin("POST", "/admin/providers", Some(json!({ "name": name, "base_url": base, "user_agent": "t", "models": "m1" }))).await.json();
+    r.admin("POST", &format!("/admin/keys/{}", p["id"]), Some(json!({ "api_key": "good" }))).await;
+    r.admin("POST", "/admin/catalog/refresh", None).await;
+}
+
+#[tokio::test]
+async fn a_group_moves_on_only_when_a_model_stays_unreachable_for_the_whole_wait() {
+    let r = Relay::start().await;
+    far_provider(&r, "far", "http://127.0.0.1:9/v1").await;
+    r.provider("b", &["good"]).await;
+    group(&r, "g", json!(["far/m1", "b/m2"])).await;
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    let auth = bearer(&key);
+    let h = [("authorization", auth.as_str())];
+    // Asked for by name, an unreachable model fails at once, as before
+    let started = std::time::Instant::now();
+    let resp = r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "far/m1", "messages": [] }))).await;
+    assert_eq!(resp.status, StatusCode::BAD_GATEWAY, "{}", resp.text);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // Through a group it is tried again for the whole wait (4 s in tests), then b/m2 answers
+    let started = std::time::Instant::now();
+    let resp = r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "g", "messages": [] }))).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+    let chats: Vec<_> = r.upstream.seen("/v1/chat/completions").iter().map(|s| s.body["model"].clone()).collect();
+    assert_eq!(chats, [json!("m2")]);
+}
+
+#[tokio::test]
+async fn a_group_stays_on_a_model_that_comes_back_within_the_wait() {
+    let r = Relay::start().await;
+    // A port nothing listens on yet; an upstream starts there two seconds in
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    far_provider(&r, "late", &format!("http://127.0.0.1:{port}/v1")).await;
+    r.provider("b", &["good"]).await;
+    group(&r, "g", json!(["late/m1", "b/m2"])).await;
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(|| async {
+            axum::Json(json!({ "choices": [{ "message": { "role": "assistant", "content": "late but here" } }], "usage": { "prompt_tokens": 1, "completion_tokens": 1 } }))
+        }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    let resp = r.public("POST", "/v1/chat/completions", &[("authorization", &bearer(&key))], Some(json!({ "model": "g", "messages": [] }))).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
+    assert_eq!(resp.json()["choices"][0]["message"]["content"], "late but here");
+    assert!(r.upstream.seen("/v1/chat/completions").is_empty(), "b/m2 is never asked");
+}
+
 #[tokio::test]
 async fn a_refused_key_hands_over_to_the_next() {
     let r = Relay::start().await;
