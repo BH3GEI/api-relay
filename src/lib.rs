@@ -18,7 +18,7 @@ mod frp;
 mod guard;
 mod handlers;
 mod pages;
-mod pool;
+pub mod pool;
 mod proxy;
 mod quota;
 mod tokens;
@@ -91,7 +91,7 @@ impl App {
             capture: capture::open(&config.capture_database_url).await,
             jwt_secret,
             http_client,
-            keys: pool::KeyPool::default(),
+            keys: pool::KeyPool::new(config.key_waits),
             catalog: catalog::Catalog::default(),
             quota: quota::QuotaCache::default(),
             guard: guard::AuthGuard::default(),

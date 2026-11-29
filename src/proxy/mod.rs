@@ -214,7 +214,9 @@ async fn try_model(state: &AppState, user: &User, headers: &HeaderMap, body: &Va
         Err(e) => return Tried::Answered(Err(e.into())),
     };
     let first = attempts.len();
-    let sent = state.keys.send(keys, attempts, |key| {
+    // A group moves on to its next model rather than try keys that are spent or refused
+    let how = pool::Use { per_key: provider.key_concurrency.max(0) as usize, last_resort: group.is_none() };
+    let sent = state.keys.send(keys, how, attempts, |key| {
         let mut req = state.http_client.post(&url)
             .header("Content-Type", "application/json")
             .header("User-Agent", &provider.user_agent)
@@ -241,6 +243,11 @@ async fn try_model(state: &AppState, user: &User, headers: &HeaderMap, body: &Va
     }
     capture.attempts(attempts.clone());
 
+    // The key's slot, if it has a cap, is held until the answer has been passed on in full
+    let (sent, slot) = match sent {
+        Ok((resp, slot)) => (Ok(resp), slot),
+        Err(e) => (Err(e), None),
+    };
     let resp = match sent {
         Ok(resp) if resp.status().is_success() && translated => match back_to_chat(resp, stream, include_usage, &entry.id).await {
             Some(resp) => resp,
@@ -259,20 +266,24 @@ async fn try_model(state: &AppState, user: &User, headers: &HeaderMap, body: &Va
                     let error = Error::api(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), "api_error", format!("Upstream answered {status}"));
                     fail(error, format!("upstream answered {status}"), Some(status))
                 }
-                Ok(resp) => Tried::Answered(pass_through(resp, None, capture.take())),
+                Ok(resp) => Tried::Answered(pass_through(resp, None, slot, capture.take())),
                 Err(e) => {
-                    let reason = match e.last_status {
-                        Some(code) => format!("all keys unavailable (last upstream status {code})"),
-                        None => "no key could reach the upstream".into(),
+                    let reason = match (e.local, e.last_status) {
+                        (Some(pool::Local::NoUsableKey), Some(code)) => format!("no usable key, none tried (last upstream status {code})"),
+                        (Some(pool::Local::NoUsableKey), None) => "no usable key, none tried".into(),
+                        (Some(pool::Local::AllKeysFull), _) => "every key at its concurrency cap".into(),
+                        (None, Some(code)) => format!("all keys unavailable (last upstream status {code})"),
+                        (None, None) => "no key could reach the upstream".into(),
                     };
-                    let status = e.last_status;
+                    // Keys at their cap read as a rate limit, so clients back off and retry
+                    let status = if e.local == Some(pool::Local::AllKeysFull) { Some(429) } else { e.last_status };
                     fail(exhausted(e), reason, status)
                 }
             };
         }
     };
     Tried::Answered(match usage {
-        Some(usage) if endpoint.is_text() && stream => pass_through(resp, Some(usage), capture.take()),
+        Some(usage) if endpoint.is_text() && stream => pass_through(resp, Some(usage), slot, capture.take()),
         Some(usage) if endpoint.is_text() => {
             let status = resp.status();
             capture.answer(status.as_u16());
@@ -285,10 +296,11 @@ async fn try_model(state: &AppState, user: &User, headers: &HeaderMap, body: &Va
             capture.tokens(input, output);
             capture.complete();
             usage.finish(input, output).await;
+            drop(slot);
             Ok(Response::builder().status(status).header(header::CONTENT_TYPE, "application/json").body(Body::from(bytes)).unwrap())
         }
         // Generated media report no tokens; the request is what counts
-        _ => pass_through(resp, None, capture.take()),
+        _ => pass_through(resp, None, slot, capture.take()),
     })
 }
 
@@ -346,6 +358,8 @@ struct Tap {
     usage: Option<Usage>,
     scanner: tokens::StreamScanner,
     capture: Capture,
+    /// The key's slot, given back when the stream is done or the client hangs up
+    _slot: Option<pool::SlotGuard>,
 }
 
 impl Tap {
@@ -383,6 +397,9 @@ async fn admit(state: &AppState, user: &User, model: &str, group: Option<&str>, 
 /// Every key failed; report it without passing on the upstream's own error body, which can
 /// name the account behind the key.
 fn exhausted(e: pool::Exhausted) -> Error {
+    if e.local == Some(pool::Local::AllKeysFull) {
+        return Error::api(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "Every upstream key is at its concurrency limit");
+    }
     match e.last_status {
         None => Error::api(StatusCode::BAD_GATEWAY, "api_error", "No upstream key could serve this request"),
         Some(code) => Error::api(
@@ -394,11 +411,11 @@ fn exhausted(e: pool::Exhausted) -> Error {
 }
 
 /// The upstream's response as it streams in, with its status and content type.
-fn pass_through(resp: reqwest::Response, usage: Option<Usage>, mut capture: Capture) -> Result<Response> {
+fn pass_through(resp: reqwest::Response, usage: Option<Usage>, slot: Option<pool::SlotGuard>, mut capture: Capture) -> Result<Response> {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     capture.answer(status.as_u16());
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
-    let tap = Tap { usage, scanner: Default::default(), capture };
+    let tap = Tap { usage, scanner: Default::default(), capture, _slot: slot };
     let stream = futures::stream::unfold((resp.bytes_stream(), tap), |(mut chunks, mut tap)| async move {
         match chunks.next().await {
             Some(chunk) => {

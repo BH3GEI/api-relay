@@ -16,9 +16,11 @@ pub struct Provider {
     pub enabled: bool,
     /// Model ids to offer in addition to what the upstream lists (some upstreams have no /models)
     pub models: String,
+    /// Requests one key may serve at once; 0 for no cap (Kimi refuses more with a 403)
+    pub key_concurrency: i64,
 }
 
-const COLUMNS: &str = "id, name, base_url, anthropic_base_url, user_agent, enabled, models";
+const COLUMNS: &str = "id, name, base_url, anthropic_base_url, user_agent, enabled, models, key_concurrency";
 
 impl Provider {
     pub fn anthropic_base(&self) -> &str {
@@ -47,6 +49,9 @@ pub struct ProviderInput {
     pub models: String,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
+    /// Left out: no cap for a new provider, unchanged for an edited one
+    #[serde(default)]
+    pub key_concurrency: Option<i64>,
 }
 
 fn enabled_by_default() -> bool {
@@ -71,14 +76,17 @@ pub async fn get_enabled(db: &Db, id: i64) -> sqlx::Result<Option<Provider>> {
 
 pub async fn create(db: &Db, p: &ProviderInput) -> sqlx::Result<Provider> {
     sqlx::query_as(&format!(
-        "INSERT INTO providers (name, base_url, anthropic_base_url, user_agent, models, enabled) VALUES (?, ?, ?, ?, ?, ?) RETURNING {COLUMNS}"
-    )).bind(&p.name).bind(&p.base_url).bind(&p.anthropic_base_url).bind(&p.user_agent).bind(&p.models).bind(p.enabled).fetch_one(db).await
+        "INSERT INTO providers (name, base_url, anthropic_base_url, user_agent, models, enabled, key_concurrency) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING {COLUMNS}"
+    )).bind(&p.name).bind(&p.base_url).bind(&p.anthropic_base_url).bind(&p.user_agent).bind(&p.models).bind(p.enabled).bind(p.key_concurrency.unwrap_or(0))
+        .fetch_one(db).await
 }
 
 pub async fn update(db: &Db, id: i64, p: &ProviderInput) -> sqlx::Result<Option<Provider>> {
     sqlx::query_as(&format!(
-        "UPDATE providers SET name = ?, base_url = ?, anthropic_base_url = ?, user_agent = ?, models = ?, enabled = ? WHERE id = ? RETURNING {COLUMNS}"
-    )).bind(&p.name).bind(&p.base_url).bind(&p.anthropic_base_url).bind(&p.user_agent).bind(&p.models).bind(p.enabled).bind(id).fetch_optional(db).await
+        "UPDATE providers SET name = ?, base_url = ?, anthropic_base_url = ?, user_agent = ?, models = ?, enabled = ?,
+            key_concurrency = COALESCE(?, key_concurrency) WHERE id = ? RETURNING {COLUMNS}"
+    )).bind(&p.name).bind(&p.base_url).bind(&p.anthropic_base_url).bind(&p.user_agent).bind(&p.models).bind(p.enabled).bind(p.key_concurrency)
+        .bind(id).fetch_optional(db).await
 }
 
 pub async fn delete(db: &Db, id: i64) -> sqlx::Result<()> {

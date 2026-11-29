@@ -16,6 +16,8 @@ const STEPS: &[&[&str]] = &[
         )",
         "ALTER TABLE usage_logs ADD COLUMN via_group TEXT",
     ],
+    // 4: a cap on how many requests one of a provider's keys serves at once (0: none)
+    &["ALTER TABLE providers ADD COLUMN key_concurrency INTEGER NOT NULL DEFAULT 0"],
 ];
 
 pub async fn migrate(db: &Db) {

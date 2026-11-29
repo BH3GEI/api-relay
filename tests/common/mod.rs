@@ -3,7 +3,8 @@
 // Each test file uses its own part of this
 #![allow(dead_code)]
 
-use api_relay::{App, config::Config};
+use api_relay::{App, config::Config, pool::Waits};
+use std::time::Duration;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -14,7 +15,7 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}};
 use tower::ServiceExt;
 
 /// A request the fake upstream received.
@@ -30,6 +31,9 @@ pub struct Seen {
 /// them: `spent` has used up its weekly quota (429) and `busy2` is at its concurrency limit
 /// (403) for its first two requests. Any other key works. Whatever the key, chat with the model
 /// `overloaded` gets 529, and streamed chat with `cut` breaks off after its first chunk.
+/// `busyall` is always at its concurrency limit. The models `slow` (600 ms) and `slow6` (5.5 s)
+/// answer late, and streamed `slow` takes 600 ms between its chunks; `SLOW_PEAK` is the most
+/// `slow` requests (streams until they end) the upstream ever served at once.
 pub struct Upstream {
     pub base: String,
     pub seen: Arc<Mutex<Vec<Seen>>>,
@@ -89,6 +93,9 @@ async fn chat(State(seen): State<Arc<Mutex<Vec<Seen>>>>, headers: HeaderMap, bod
     if key(&headers) == "spent" {
         return (StatusCode::TOO_MANY_REQUESTS, r#"{"error":{"message":"You've reached your weekly (7-day) usage limit.","type":"exceeded_current_quota_error"}}"#).into_response();
     }
+    if key(&headers) == "busyall" {
+        return (StatusCode::FORBIDDEN, r#"{"error":{"message":"You've reached your concurrent request limit.","type":"access_terminated_error"}}"#).into_response();
+    }
     let tries = seen.lock().unwrap().iter().filter(|s| s.path == "/v1/chat/completions" && key(&s.headers) == "busy2").count();
     if key(&headers) == "busy2" && tries <= 2 {
         return (StatusCode::FORBIDDEN, r#"{"error":{"message":"You've reached your concurrent request limit.","type":"access_terminated_error"}}"#).into_response();
@@ -99,6 +106,29 @@ async fn chat(State(seen): State<Arc<Mutex<Vec<Seen>>>>, headers: HeaderMap, bod
     }
     if req["model"] == "overloaded" {
         return (StatusCode::from_u16(529).unwrap(), r#"{"error":{"message":"overloaded"}}"#).into_response();
+    }
+    if req["model"] == "slow6" {
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+    }
+    if req["model"] == "slow" {
+        let now = SLOW_NOW.fetch_add(1, Ordering::SeqCst) + 1;
+        SLOW_PEAK.fetch_max(now, Ordering::SeqCst);
+        if req["stream"] == true {
+            let chunks = futures::stream::unfold(0, |n| async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                match n {
+                    0 => Some((Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")), 1)),
+                    1 => Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), 2)),
+                    _ => {
+                        SLOW_NOW.fetch_sub(1, Ordering::SeqCst);
+                        None
+                    }
+                }
+            });
+            return ([("content-type", "text/event-stream")], Body::from_stream(chunks)).into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        SLOW_NOW.fetch_sub(1, Ordering::SeqCst);
     }
     if req["model"] == "cut" && req["stream"] == true {
         // The first chunk goes out, and only then does the upstream go away
@@ -189,6 +219,8 @@ pub struct Relay {
 }
 
 static DB_SEQ: AtomicU64 = AtomicU64::new(0);
+static SLOW_NOW: AtomicUsize = AtomicUsize::new(0);
+pub static SLOW_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 impl Relay {
     /// A relay on LazyCat with a public listener; the LazyCat admin `yao` is signed in.
@@ -207,6 +239,8 @@ impl Relay {
             tunnel_log: None,
             frpc_path: None,
             frp_bind_addr: None,
+            // Short, so tests that wait for busy keys don't wait as long as the relay does
+            key_waits: Waits { busy: Duration::from_secs(4), total: Duration::from_secs(5) },
         };
         let app = App::new(&config).await;
         let upstream = Upstream::start().await;

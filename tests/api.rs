@@ -323,6 +323,102 @@ async fn a_busy_key_is_waited_for_and_a_spent_one_set_aside() {
 }
 
 #[tokio::test]
+async fn a_key_that_stays_busy_is_given_up_on_within_the_busy_wait() {
+    let r = Relay::start().await;
+    r.provider("fake", &["busyall"]).await;
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    let started = std::time::Instant::now();
+    let resp = r.public("POST", "/v1/chat/completions", &[("authorization", &bearer(&key))], Some(json!({ "model": "fake/m1", "messages": [] }))).await;
+    let waited = started.elapsed();
+    assert_eq!(resp.status, StatusCode::FORBIDDEN, "{}", resp.text);
+    // The tests' busy wait is 4 s: tries at 0, 1 and 3 s, and no pause that would end past 4 s
+    assert_eq!(r.upstream.seen("/v1/chat/completions").len(), 3);
+    assert!(waited >= std::time::Duration::from_secs(3) && waited < std::time::Duration::from_secs(4), "{waited:?}");
+}
+
+/// A provider whose models include the fake upstream's slow ones, with one good key.
+async fn slow_provider(r: &Relay) -> i64 {
+    let p = r.admin("POST", "/admin/providers", Some(json!({
+        "name": "fake", "base_url": format!("{}/v1", r.upstream.base), "user_agent": "t", "models": "slow, slow6",
+    }))).await.json();
+    let id = p["id"].as_i64().unwrap();
+    assert_eq!(p["key_concurrency"], 0, "no cap unless asked");
+    r.admin("POST", &format!("/admin/keys/{id}"), Some(json!({ "api_key": "good" }))).await;
+    r.admin("POST", "/admin/catalog/refresh", None).await;
+    id
+}
+
+#[tokio::test]
+async fn a_capped_key_serves_its_cap_at_once_and_queues_the_rest() {
+    use std::sync::atomic::Ordering;
+    let r = Relay::start().await;
+    let id = slow_provider(&r).await;
+    let base = format!("{}/v1", r.upstream.base);
+    let edit = |cap: Value| {
+        let mut body = json!({ "name": "fake", "base_url": base, "user_agent": "t", "models": "slow, slow6" });
+        if !cap.is_null() {
+            body["key_concurrency"] = cap;
+        }
+        let (r, path) = (&r, format!("/admin/providers/{id}"));
+        async move { r.admin("PUT", &path, Some(body)).await }
+    };
+    assert_eq!(edit(json!(-1)).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(edit(json!(1)).await.json()["key_concurrency"], 1);
+    // Saving the provider without the field (as the admin page does) keeps the cap
+    assert_eq!(edit(Value::Null).await.json()["key_concurrency"], 1);
+
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    let auth = bearer(&key);
+    let h = [("authorization", auth.as_str())];
+    let chat = |stream: bool| r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "fake/slow", "messages": [], "stream": stream })));
+    // Two at once on a key capped at one: the second waits its turn, the upstream never sees two
+    let started = std::time::Instant::now();
+    let (a, b) = tokio::join!(chat(false), chat(false));
+    assert_eq!((a.status, b.status), (StatusCode::OK, StatusCode::OK), "{} {}", a.text, b.text);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(1200), "one after the other");
+    // A stream holds its slot until it ends
+    let (a, b) = tokio::join!(chat(true), chat(true));
+    assert!(a.text.contains("[DONE]") && b.text.contains("[DONE]"));
+    assert_eq!(common::SLOW_PEAK.load(Ordering::SeqCst), 1);
+    assert_eq!(r.upstream.seen("/v1/chat/completions").len(), 4, "waiting for a slot sends nothing upstream");
+
+    // A request still waiting when the total wait (5 s in tests) runs out gives up as rate limited
+    let slow6 = r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "fake/slow6", "messages": [] })));
+    let late = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let started = std::time::Instant::now();
+        (chat(false).await, started.elapsed())
+    };
+    let (first, (second, waited)) = tokio::join!(slow6, late);
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS, "{}", second.text);
+    assert!(waited >= std::time::Duration::from_secs(4) && waited < std::time::Duration::from_millis(5300), "{waited:?}");
+    assert_eq!(r.upstream.seen("/v1/chat/completions").len(), 5);
+
+    // Every slot came back
+    let keys = r.admin("GET", &format!("/admin/keys/{id}"), None).await.json();
+    assert_eq!(keys[0]["status"]["in_flight"], 0);
+}
+
+#[tokio::test]
+async fn a_streamed_answer_that_breaks_off_gives_its_slot_back() {
+    let r = Relay::start().await;
+    let p = r.admin("POST", "/admin/providers", Some(json!({
+        "name": "cc", "base_url": format!("{}/v1", r.upstream.base), "user_agent": "t", "models": "cut", "key_concurrency": 1,
+    }))).await.json();
+    r.admin("POST", &format!("/admin/keys/{}", p["id"]), Some(json!({ "api_key": "good" }))).await;
+    r.admin("POST", "/admin/catalog/refresh", None).await;
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    for _ in 0..2 {
+        let resp = r.public("POST", "/v1/chat/completions", &[("authorization", &bearer(&key))], Some(json!({ "model": "cc/cut", "messages": [], "stream": true }))).await;
+        assert_eq!(resp.status, StatusCode::OK);
+    }
+    assert_eq!(r.upstream.seen("/v1/chat/completions").len(), 2, "the second went straight through");
+    let keys = r.admin("GET", &format!("/admin/keys/{}", p["id"]), None).await.json();
+    assert_eq!(keys[0]["status"]["in_flight"], 0);
+}
+
+#[tokio::test]
 async fn a_refused_key_hands_over_to_the_next() {
     let r = Relay::start().await;
     // A key that lists models fine but is refused for chat
@@ -753,7 +849,8 @@ async fn a_group_moves_on_when_a_model_cannot_serve() {
     let m = r.public("POST", "/v1/messages", &[("x-api-key", &key)], Some(json!({ "model": "anth", "max_tokens": 5, "messages": [] }))).await;
     assert_eq!(m.status, StatusCode::OK, "{}", m.text);
     let seen: Vec<_> = r.upstream.seen("/v1/messages").iter().map(|s| (s.headers["x-api-key"].to_str().unwrap().to_string(), s.body["model"].clone())).collect();
-    assert_eq!(seen, [("bad".into(), json!("x1")), ("good".into(), json!("m2"))]);
+    // dead's key was refused listing models, so it is set aside and the group skips dead/x1
+    assert_eq!(seen, [("good".into(), json!("m2"))]);
     let resp = r.public("POST", "/v1/responses", &h, Some(json!({ "model": "anth", "input": "hi" }))).await;
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
     assert_eq!(r.upstream.seen("/v1/responses").last().unwrap().body["model"], "m2");
@@ -776,6 +873,16 @@ async fn a_group_moves_on_when_a_model_cannot_serve() {
     let attempts: Vec<_> = detail["attempts"].as_array().unwrap().iter().map(|a| (a["model"].clone(), a["status"].clone())).collect();
     assert_eq!(attempts, [(json!("a/m1"), json!(429)), (json!("b/m2"), json!(200))]);
     assert_eq!(detail["request"]["model"], "m2");
+
+    // Now a/m1's only key is set aside: the group goes straight to b/m2, sending a/m1 nothing,
+    // while a/m1 asked for by name still tries its key as a last resort
+    let n = r.upstream.seen("/v1/chat/completions").len();
+    let resp = r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "auto", "messages": [] }))).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
+    let resp = r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "a/m1", "messages": [] }))).await;
+    assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS, "{}", resp.text);
+    let tried: Vec<_> = r.upstream.seen("/v1/chat/completions").iter().skip(n).map(|s| s.headers["authorization"].to_str().unwrap().to_string()).collect();
+    assert_eq!(tried, ["Bearer good", "Bearer spent"]);
 }
 
 #[tokio::test]
@@ -791,7 +898,7 @@ async fn a_group_whose_models_all_fail_says_why_each_did() {
     assert_eq!(resp.status, StatusCode::BAD_GATEWAY, "{}", resp.text);
     let message = resp.json()["error"]["message"].as_str().unwrap().to_string();
     assert_eq!(message, "Every model in group auto failed: a/m1: all keys unavailable (last upstream status 429); \
-        dead/x1: all keys unavailable (last upstream status 401); c/overloaded: upstream answered 529; zhipu/glm-5.3: not in the model list");
+        dead/x1: no usable key, none tried (last upstream status 401); c/overloaded: upstream answered 529; zhipu/glm-5.3: not in the model list");
     assert!(!resp.text.contains("a@b.c") && !resp.text.contains("overloaded\"}"), "upstream bodies stay out");
     // Rate limited everywhere reads as a rate limit
     let resp = r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "limited", "messages": [] }))).await;

@@ -1,7 +1,8 @@
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 // Upstream statuses that mean "this key can't serve right now, try the next one"
 const RETRY_STATUSES: &[u16] = &[401, 402, 403, 429, 502, 503, 504];
@@ -10,11 +11,77 @@ const RETRY_STATUSES: &[u16] = &[401, 402, 403, 429, 502, 503, 504];
 ///
 /// Keys are sticky rather than round-robin: upstream prompt caches are per account,
 /// so staying on one key until it fails keeps an agent's cache warm.
-#[derive(Default)]
 pub struct KeyPool {
     /// Until when each failed key is held back, and whether it's set aside entirely meanwhile
     cooldowns: Mutex<HashMap<String, (Instant, bool)>>,
     stats: Mutex<HashMap<String, KeyStatus>>,
+    /// Requests each key is serving right now, for providers that cap that per key
+    slots: Arc<Slots>,
+    waits: Waits,
+}
+
+/// How long one request waits for busy keys.
+#[derive(Clone, Copy)]
+pub struct Waits {
+    /// Retrying keys the upstream called busy (at their concurrency limit) stops after this
+    pub busy: Duration,
+    /// All waiting — for busy keys and for a free slot on a capped key — stops after this,
+    /// counted from the request's first try
+    pub total: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Waits {
+        Waits { busy: Duration::from_secs(10), total: Duration::from_secs(15) }
+    }
+}
+
+impl Default for KeyPool {
+    fn default() -> KeyPool {
+        KeyPool::new(Waits::default())
+    }
+}
+
+#[derive(Default)]
+struct Slots {
+    in_flight: Mutex<HashMap<String, usize>>,
+    freed: Notify,
+}
+
+/// One request's place on a key with a concurrency cap; the place is given back when this is
+/// dropped. Hold it for as long as the upstream's answer is being read, streaming included.
+pub struct SlotGuard {
+    key: String,
+    slots: Arc<Slots>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let mut in_flight = self.slots.in_flight.lock().unwrap();
+        if let Some(n) = in_flight.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                in_flight.remove(&self.key);
+            }
+        }
+        drop(in_flight);
+        self.slots.freed.notify_waiters();
+    }
+}
+
+/// How a request may use a provider's keys.
+#[derive(Clone, Copy)]
+pub struct Use {
+    /// Requests one key may serve at once; 0 for no cap
+    pub per_key: usize,
+    /// Try keys set aside (spent or refused) when nothing else is left. A model group says no,
+    /// so it moves straight on to its next model.
+    pub last_resort: bool,
+}
+
+impl Use {
+    /// No cap, and every key as a last resort: model lists, files.
+    pub const ANY: Use = Use { per_key: 0, last_resort: true };
 }
 
 /// Every key was tried and none could serve the request.
@@ -22,6 +89,17 @@ pub struct KeyPool {
 pub struct Exhausted {
     /// Status of the last upstream answer, None when there were no keys or no answer at all
     pub last_status: Option<u16>,
+    /// Why no upstream answer was waited for, when that's the reason
+    pub local: Option<Local>,
+}
+
+/// Why the relay gave up without an upstream's answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Local {
+    /// Every key is spent or refused (only when not trying them as a last resort)
+    NoUsableKey,
+    /// Every usable key stayed at its concurrency cap for the whole wait
+    AllKeysFull,
 }
 
 /// One try of one key, for the record of the call.
@@ -57,15 +135,41 @@ pub struct KeyStatus {
     pub last_used: Option<u64>,
     /// Seconds left before the key is tried first again; 0 when ready
     pub cooling_secs: u64,
+    /// Requests it is serving right now, when its provider caps that
+    pub in_flight: usize,
 }
 
-/// How long a busy provider is waited for before the request gives up
-const BUSY_WAIT: Duration = Duration::from_secs(60);
+/// How often a request waiting for a free slot looks again, in case a release went unnoticed
+const SLOT_POLL: Duration = Duration::from_millis(250);
 
 impl KeyPool {
+    pub fn new(waits: Waits) -> KeyPool {
+        KeyPool { cooldowns: Default::default(), stats: Default::default(), slots: Default::default(), waits }
+    }
+
+    /// A place on `key` if it has one free under `cap` (0: no cap, and nothing to hold).
+    fn take_slot(&self, key: &str, cap: usize) -> Option<Option<SlotGuard>> {
+        if cap == 0 {
+            return Some(None);
+        }
+        let mut in_flight = self.slots.in_flight.lock().unwrap();
+        let n = in_flight.entry(key.to_string()).or_default();
+        if *n >= cap {
+            return None;
+        }
+        *n += 1;
+        Some(Some(SlotGuard { key: key.to_string(), slots: self.slots.clone() }))
+    }
+
+    /// Requests `key` is serving right now under a cap.
+    pub fn in_flight(&self, key: &str) -> usize {
+        self.slots.in_flight.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
     /// Keys in try order: ready keys in priority order, then cooling keys, soonest ready first.
-    /// Keys set aside (spent or refused) are left out while they cool, unless nothing else is left.
-    fn order(&self, keys: Vec<String>) -> Vec<String> {
+    /// Keys set aside (spent or refused) are left out while they cool; when nothing else is
+    /// left they are tried as a `last_resort`, or not at all.
+    fn order(&self, keys: Vec<String>, last_resort: bool) -> Vec<String> {
         let now = Instant::now();
         let cooldowns = self.cooldowns.lock().unwrap();
         let held = |k: &String| cooldowns.get(k).filter(|(until, _)| *until > now).copied();
@@ -73,7 +177,7 @@ impl KeyPool {
         cooling.sort_by_key(|k| held(k).map(|(until, _)| until));
         let (aside, cooling): (Vec<String>, Vec<String>) = cooling.into_iter().partition(|k| held(k).is_some_and(|(_, aside)| aside));
         if ready.is_empty() && cooling.is_empty() {
-            return aside;
+            return if last_resort { aside } else { Vec::new() };
         }
         ready.into_iter().chain(cooling).collect()
     }
@@ -94,6 +198,7 @@ impl KeyPool {
         let mut s = self.stats.lock().unwrap().get(key).cloned().unwrap_or_default();
         s.cooling_secs = self.cooldowns.lock().unwrap().get(key)
             .map_or(0, |(until, _)| until.saturating_duration_since(Instant::now()).as_secs());
+        s.in_flight = self.in_flight(key);
         s
     }
 
@@ -102,17 +207,35 @@ impl KeyPool {
     /// attempt is added to `attempts`.
     ///
     /// Keys that were only busy (at their concurrency limit) are tried again for a while
-    /// before giving up, so a burst waits its turn instead of failing.
-    pub async fn send<F>(&self, keys: Vec<String>, attempts: &mut Vec<Attempt>, build: F) -> Result<reqwest::Response, Exhausted>
+    /// before giving up, so a burst waits its turn instead of failing. With a cap per key, keys
+    /// at the cap aren't sent to at all; the request waits for a free slot instead. The slot
+    /// comes back with the response: keep it until the response has been read to the end.
+    pub async fn send<F>(&self, keys: Vec<String>, how: Use, attempts: &mut Vec<Attempt>, build: F) -> Result<(reqwest::Response, Option<SlotGuard>), Exhausted>
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
         let started = Instant::now();
-        let mut keys = self.order(keys);
+        let all = keys.clone();
+        let keys = self.order(keys, how.last_resort);
+        if keys.is_empty() {
+            if all.is_empty() || how.last_resort {
+                return Err(Exhausted { last_status: None, local: None });
+            }
+            // What the keys last answered, as trying them all again would most likely end
+            let last_status = all.last().and_then(|k| self.stats.lock().unwrap().get(k)?.last_result.as_deref()?.parse().ok());
+            return Err(Exhausted { last_status, local: Some(Local::NoUsableKey) });
+        }
+        let mut to_try = keys.clone();
         let mut last_status = None;
-        for round in 1u32.. {
+        let mut busy_rounds = 0u32;
+        loop {
             let mut busy = Vec::new();
-            for key in &keys {
+            let mut full = Vec::new();
+            for key in &to_try {
+                let Some(slot) = self.take_slot(key, how.per_key) else {
+                    full.push(key.clone());
+                    continue;
+                };
                 let tried = Instant::now();
                 let mut attempt = |status, served, failure: Option<String>, detail: Option<String>| attempts.push(Attempt {
                     model: None, key: tail(key).to_string(), status, served, failure,
@@ -138,12 +261,13 @@ impl KeyPool {
                     self.record(key, status.to_string(), true);
                     self.cooldowns.lock().unwrap().remove(key);
                     attempt(Some(status), true, None, None);
-                    return Ok(resp);
+                    return Ok((resp, slot));
                 }
                 self.record(key, status.to_string(), false);
                 let retry_after = retry_after(&resp);
                 // The body isn't passed on: upstream errors can name the account behind the key
                 let body = resp.text().await.unwrap_or_default();
+                drop(slot);
                 let failure = Failure::of(status, &body);
                 attempt(Some(status), false, Some(format!("{failure:?}")), Some(body));
                 let dur = failure.cooldown(retry_after);
@@ -154,15 +278,30 @@ impl KeyPool {
                 }
                 last_status = Some(status);
             }
-            let pause = Duration::from_secs(round.min(5) as u64);
-            if busy.is_empty() || started.elapsed() + pause > BUSY_WAIT {
-                break;
-            }
-            tokio::time::sleep(pause).await;
-            keys = busy;
-        }
 
-        Err(Exhausted { last_status })
+            // Busy keys are retried after a growing pause, within the busy wait; keys at their
+            // cap are waited for until any slot frees, within the total wait
+            let elapsed = started.elapsed();
+            let left = self.waits.total.saturating_sub(elapsed);
+            let pause = Duration::from_secs((busy_rounds + 1).min(5) as u64);
+            let retry_busy = !busy.is_empty() && elapsed + pause <= self.waits.busy && pause <= left;
+            if !retry_busy {
+                busy.clear();
+            }
+            if (busy.is_empty() && full.is_empty()) || left.is_zero() {
+                let local = (last_status.is_none() && !full.is_empty()).then_some(Local::AllKeysFull);
+                return Err(Exhausted { last_status, local });
+            }
+            if retry_busy {
+                busy_rounds += 1;
+                tokio::time::sleep(pause).await;
+            } else {
+                // Only keys at their cap are left: wake when a slot frees (or look again shortly)
+                let _ = tokio::time::timeout(SLOT_POLL.min(left), self.slots.freed.notified()).await;
+            }
+            // Try again in the keys' order, the busy and the full alike
+            to_try = keys.iter().filter(|k| busy.contains(k) || full.contains(k)).cloned().collect();
+        }
     }
 }
 

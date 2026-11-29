@@ -20,6 +20,8 @@ pub struct Config {
     pub frpc_path: Option<String>,
     /// The HTTPS listener frpc forwards to; serves what the public listener does
     pub frp_bind_addr: Option<String>,
+    /// How long a request waits for busy keys (tests shorten it)
+    pub key_waits: crate::pool::Waits,
 }
 
 impl Config {
@@ -36,6 +38,7 @@ impl Config {
             tunnel_log: var("TUNNEL_LOG").map(PathBuf::from),
             frpc_path: var("FRPC_PATH"),
             frp_bind_addr: var("FRP_BIND_ADDR"),
+            key_waits: Default::default(),
         }
     }
 }

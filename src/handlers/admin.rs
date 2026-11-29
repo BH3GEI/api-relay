@@ -66,13 +66,23 @@ pub async fn providers(State(state): St, _: Admin) -> Result<Json<Vec<Provider>>
     Ok(Json(db::providers::list(&state.db).await?))
 }
 
+/// A cap below 0 means nothing; 0 is no cap.
+fn check_provider(req: &ProviderInput) -> Result<()> {
+    if req.key_concurrency.is_some_and(|n| n < 0) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY.into());
+    }
+    Ok(())
+}
+
 pub async fn create_provider(State(state): St, _: Admin, Json(req): Json<ProviderInput>) -> Result<Json<Provider>> {
+    check_provider(&req)?;
     let provider = db::providers::create(&state.db, &req).await?;
     catalog::refresh_in_background(&state);
     Ok(Json(provider))
 }
 
 pub async fn update_provider(State(state): St, _: Admin, Path(id): Path<i64>, Json(req): Json<ProviderInput>) -> Result<Json<Provider>> {
+    check_provider(&req)?;
     let provider = db::providers::update(&state.db, id, &req).await?.or_not_found()?;
     catalog::refresh_in_background(&state);
     Ok(Json(provider))
