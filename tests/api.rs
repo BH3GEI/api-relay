@@ -512,6 +512,45 @@ async fn a_group_still_waits_when_its_busy_key_ran_out_of_time_before_another_ke
 }
 
 #[tokio::test]
+async fn a_group_moves_on_when_its_key_was_only_at_its_cap_and_then_turns_out_spent() {
+    let r = Relay::start().await;
+    let k = r.provider("k", &["flip"]).await;
+    r.provider("b", &["good"]).await;
+    let p = r.admin("GET", "/admin/providers", None).await.json();
+    let mut body = p.as_array().unwrap().iter().find(|p| p["id"] == k).unwrap().clone();
+    body["key_concurrency"] = json!(1);
+    r.admin("PUT", &format!("/admin/providers/{k}"), Some(body)).await;
+    group(&r, "g", json!(["k/m1", "b/m2"])).await;
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    let auth = bearer(&key);
+    let h = [("authorization", auth.as_str())];
+    // The second request waits for flip's slot, then finds flip out of quota: no key of k/m1 is
+    // left that could serve, so it isn't saturation, and b/m2 answers
+    let first = r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "k/m1", "messages": [] })));
+    let second = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "g", "messages": [] }))).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!((first.status, second.status), (StatusCode::OK, StatusCode::OK), "{}", second.text);
+    let auths: Vec<_> = r.upstream.seen("/v1/chat/completions").iter().map(|s| s.headers["authorization"].to_str().unwrap().to_string()).collect();
+    assert_eq!(auths, ["Bearer flip", "Bearer flip", "Bearer good"]);
+}
+
+#[tokio::test]
+async fn a_group_moves_on_when_its_key_was_busy_and_then_turns_out_spent() {
+    let r = Relay::start().await;
+    r.provider("k", &["busy2spent"]).await;
+    r.provider("b", &["good"]).await;
+    group(&r, "g", json!(["k/m1", "b/m2"])).await;
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    let resp = r.public("POST", "/v1/chat/completions", &[("authorization", &bearer(&key))], Some(json!({ "model": "g", "messages": [] }))).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
+    let auths: Vec<_> = r.upstream.seen("/v1/chat/completions").iter().map(|s| s.headers["authorization"].to_str().unwrap().to_string()).collect();
+    assert_eq!(auths, ["Bearer busy2spent", "Bearer busy2spent", "Bearer good"]);
+}
+
+#[tokio::test]
 async fn the_saved_model_list_serves_at_once_while_an_upstream_hangs() {
     let mut r = Relay::start().await;
     r.provider("fake", &["good"]).await;

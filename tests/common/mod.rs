@@ -32,7 +32,7 @@ pub struct Seen {
 /// (403) for its first two requests. Any other key works. Whatever the key, chat with the model
 /// `overloaded` gets 529, and streamed chat with `cut` breaks off after its first chunk.
 /// `busyall` is always at its concurrency limit. `flip` answers its first chat after 4.5 s, and
-/// is out of quota (429) from then on. The models `slow` (600 ms) and `slow6` (5.5 s)
+/// is out of quota (429) from then on. `busy2spent` is busy once, then out of quota. The models `slow` (600 ms) and `slow6` (5.5 s)
 /// answer late, and streamed `slow` takes 600 ms between its chunks; `SLOW_PEAK` is the most
 /// `slow` requests (streams until they end) the upstream ever served at once.
 pub struct Upstream {
@@ -100,6 +100,14 @@ async fn chat(State(seen): State<Arc<Mutex<Vec<Seen>>>>, headers: HeaderMap, bod
             return (StatusCode::TOO_MANY_REQUESTS, r#"{"error":{"message":"You've reached your weekly (7-day) usage limit.","type":"exceeded_current_quota_error"}}"#).into_response();
         }
         tokio::time::sleep(Duration::from_millis(4500)).await;
+    }
+    if key(&headers) == "busy2spent" {
+        let before = seen.lock().unwrap().iter().filter(|s| s.path == "/v1/chat/completions" && key(&s.headers) == "busy2spent").count();
+        return if before <= 1 {
+            (StatusCode::FORBIDDEN, r#"{"error":{"message":"You've reached your concurrent request limit.","type":"access_terminated_error"}}"#).into_response()
+        } else {
+            (StatusCode::TOO_MANY_REQUESTS, r#"{"error":{"message":"You've reached your weekly (7-day) usage limit.","type":"exceeded_current_quota_error"}}"#).into_response()
+        };
     }
     if key(&headers) == "busyall" {
         return (StatusCode::FORBIDDEN, r#"{"error":{"message":"You've reached your concurrent request limit.","type":"access_terminated_error"}}"#).into_response();
