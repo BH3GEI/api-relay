@@ -100,6 +100,16 @@ impl Catalog {
         self.rebuild(state).await
     }
 
+    /// Fill the catalog from the model lists saved at the last refresh, before the relay starts
+    /// serving: an upstream that hangs at start then doesn't leave the catalog empty while the
+    /// first refresh waits on it. It still counts as stale, so a miss refreshes as before.
+    pub async fn load(&self, db: &db::Db) {
+        let Ok(providers) = db::providers::list_enabled(db).await else { return };
+        let saved = saved_lists(db).await;
+        let entries = providers.iter().flat_map(|p| entries_for(p, saved.get(&p.id).cloned().unwrap_or_default())).collect();
+        *self.entries.write().unwrap() = entries;
+    }
+
     async fn rebuild(&self, state: &AppState) -> bool {
         let Ok(providers) = db::providers::list_enabled(&state.db).await else { return false };
 
@@ -107,14 +117,12 @@ impl Catalog {
             m.entry(e.provider_id).or_default().push(e);
             m
         });
-        // The lists last fetched, kept for a start when an upstream can't be reached
-        let mut saved: HashMap<i64, Vec<(String, Value)>> = db::settings::get(&state.db, db::settings::CATALOG)
-            .await.ok().flatten().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        let mut saved = saved_lists(&state.db).await;
         let mut all_fetched = true;
 
         let mut entries = Vec::new();
         for p in &providers {
-            let mut models: Vec<(String, Value)> = match fetch_models(state, p).await {
+            let models: Vec<(String, Value)> = match fetch_models(state, p).await {
                 Some(listed) => {
                     saved.insert(p.id, listed.clone());
                     listed
@@ -127,26 +135,7 @@ impl Catalog {
                     }
                 }
             };
-            // The admin's list adds models the upstream doesn't list, and `id=context` declares a
-            // context length the upstream doesn't report (or reports wrongly)
-            for (id, context) in extra_models(&p.models) {
-                let i = match models.iter().position(|(m, _)| m == id) {
-                    Some(i) => i,
-                    None => {
-                        models.push((id.to_string(), Value::Object(Default::default())));
-                        models.len() - 1
-                    }
-                };
-                if let (Some(context), Value::Object(meta)) = (context, &mut models[i].1) {
-                    meta.insert("context_length".into(), context.into());
-                }
-            }
-            entries.extend(models.into_iter().map(|(upstream_model, meta)| Entry {
-                id: format!("{}/{}", p.name, upstream_model),
-                provider_id: p.id,
-                upstream_model,
-                meta,
-            }));
+            entries.extend(entries_for(p, models));
         }
 
         *self.entries.write().unwrap() = entries;
@@ -157,6 +146,36 @@ impl Catalog {
         }
         all_fetched
     }
+}
+
+/// The model lists last fetched, by provider id, kept for a start when an upstream can't be reached.
+async fn saved_lists(db: &db::Db) -> HashMap<i64, Vec<(String, Value)>> {
+    db::settings::get(db, db::settings::CATALOG).await.ok().flatten()
+        .and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+}
+
+/// A provider's catalog entries from the models it lists. The admin's list adds models the
+/// upstream doesn't list, and `id=context` declares a context length the upstream doesn't report
+/// (or reports wrongly).
+fn entries_for(p: &Provider, mut models: Vec<(String, Value)>) -> Vec<Entry> {
+    for (id, context) in extra_models(&p.models) {
+        let i = match models.iter().position(|(m, _)| m == id) {
+            Some(i) => i,
+            None => {
+                models.push((id.to_string(), Value::Object(Default::default())));
+                models.len() - 1
+            }
+        };
+        if let (Some(context), Value::Object(meta)) = (context, &mut models[i].1) {
+            meta.insert("context_length".into(), context.into());
+        }
+    }
+    models.into_iter().map(|(upstream_model, meta)| Entry {
+        id: format!("{}/{}", p.name, upstream_model),
+        provider_id: p.id,
+        upstream_model,
+        meta,
+    }).collect()
 }
 
 /// `GET {base_url}/models` from the upstream, as (id, metadata) pairs.

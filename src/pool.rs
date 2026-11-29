@@ -235,6 +235,8 @@ impl KeyPool {
         // Keys the upstream called busy, waiting until `busy_at` to be tried again
         let mut waiting: Vec<String> = Vec::new();
         let mut busy_at = started;
+        // Some key was busy until it ran out of time, so the provider could have served
+        let mut had_busy = false;
         loop {
             let mut busy = Vec::new();
             let mut full = Vec::new();
@@ -298,10 +300,11 @@ impl KeyPool {
             let busy_too_long = !waiting.is_empty() && busy_at > started + self.waits.busy;
             if busy_too_long {
                 waiting.clear();
+                had_busy = true;
             }
             let deadline = started + self.waits.total;
             if waiting.is_empty() && full.is_empty() {
-                return Err(Exhausted { last_status, local: None, busy: busy_too_long });
+                return Err(Exhausted { last_status, local: None, busy: had_busy });
             }
             let now = Instant::now();
             if now >= deadline {

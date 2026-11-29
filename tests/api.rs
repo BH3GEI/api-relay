@@ -484,6 +484,57 @@ async fn the_model_list_survives_a_restart_with_the_upstream_unreachable() {
 }
 
 #[tokio::test]
+async fn a_group_still_waits_when_its_busy_key_ran_out_of_time_before_another_key_failed() {
+    let r = Relay::start().await;
+    let k = r.provider("k", &["busyall", "flip"]).await;
+    r.provider("b", &["good"]).await;
+    let p = r.admin("GET", "/admin/providers", None).await.json();
+    let mut body = p.as_array().unwrap().iter().find(|p| p["id"] == k).unwrap().clone();
+    body["key_concurrency"] = json!(1);
+    r.admin("PUT", &format!("/admin/providers/{k}"), Some(body)).await;
+    group(&r, "g", json!(["k/m1", "b/m2"])).await;
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    let auth = bearer(&key);
+    let h = [("authorization", auth.as_str())];
+    // The first request holds flip's only slot for 4.5 s; the second meanwhile finds busyall busy
+    // until the busy wait (4 s) is over, then flip free but out of quota. Some key was only busy,
+    // so the group still doesn't move on to b/m2
+    let first = r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "k/m1", "messages": [] })));
+    let second = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "g", "messages": [] }))).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS, "{}", second.text);
+    let auths: Vec<_> = r.upstream.seen("/v1/chat/completions").iter().map(|s| s.headers["authorization"].to_str().unwrap().to_string()).collect();
+    assert!(auths.iter().filter(|a| *a == "Bearer flip").count() == 2 && !auths.contains(&"Bearer good".to_string()), "{auths:?}");
+}
+
+#[tokio::test]
+async fn the_saved_model_list_serves_at_once_while_an_upstream_hangs() {
+    let mut r = Relay::start().await;
+    r.provider("fake", &["good"]).await;
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    // An upstream that takes connections and never answers, like one behind a dropped route
+    let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_url = format!("http://{}/v1", hang.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = vec![];
+        while let Ok((socket, _)) = hang.accept().await {
+            held.push(socket);
+        }
+    });
+    sqlx::query("UPDATE providers SET base_url = ?").bind(&hang_url).execute(&r.app.state.db).await.unwrap();
+    r.restart().await;
+    let started = std::time::Instant::now();
+    let list = r.public("GET", "/v1/models", &[("authorization", &bearer(&key))], None).await.json();
+    let ids: Vec<_> = list["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+    assert!(ids.contains(&"fake/m1".to_string()), "{ids:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "no wait for the hanging refresh");
+}
+
+#[tokio::test]
 async fn a_refused_key_hands_over_to_the_next() {
     let r = Relay::start().await;
     // A key that lists models fine but is refused for chat

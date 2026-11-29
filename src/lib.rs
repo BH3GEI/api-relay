@@ -100,6 +100,8 @@ impl App {
             tunnel: tunnel::Tunnel::new(config.cloudflared_path.clone(), config.public_bind_addr.as_deref(), config.tunnel_log.clone()),
             frp: frp::Frp::new(config.frpc_path.clone(), config.frp_bind_addr.clone()),
         });
+        // The saved model lists serve until the first refresh is done
+        state.catalog.load(&state.db).await;
         catalog::spawn_refresher(state.clone());
         tunnel::spawn(state.clone());
 
