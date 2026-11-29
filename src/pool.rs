@@ -32,7 +32,9 @@ pub struct Waits {
 
 impl Default for Waits {
     fn default() -> Waits {
-        Waits { busy: Duration::from_secs(10), total: Duration::from_secs(15) }
+        // Saturated keys are waited for rather than handed to another model: slower, but the
+        // request stays on the provider it was meant for
+        Waits { busy: Duration::from_secs(60), total: Duration::from_secs(60) }
     }
 }
 
@@ -91,6 +93,8 @@ pub struct Exhausted {
     pub last_status: Option<u16>,
     /// Why no upstream answer was waited for, when that's the reason
     pub local: Option<Local>,
+    /// Gave up only for lack of time: some key could serve, but stayed busy or at its cap
+    pub busy: bool,
 }
 
 /// Why the relay gave up without an upstream's answer.
@@ -219,15 +223,18 @@ impl KeyPool {
         let keys = self.order(keys, how.last_resort);
         if keys.is_empty() {
             if all.is_empty() || how.last_resort {
-                return Err(Exhausted { last_status: None, local: None });
+                return Err(Exhausted { last_status: None, local: None, busy: false });
             }
             // What the keys last answered, as trying them all again would most likely end
             let last_status = all.last().and_then(|k| self.stats.lock().unwrap().get(k)?.last_result.as_deref()?.parse().ok());
-            return Err(Exhausted { last_status, local: Some(Local::NoUsableKey) });
+            return Err(Exhausted { last_status, local: Some(Local::NoUsableKey), busy: false });
         }
         let mut to_try = keys.clone();
         let mut last_status = None;
         let mut busy_rounds = 0u32;
+        // Keys the upstream called busy, waiting until `busy_at` to be tried again
+        let mut waiting: Vec<String> = Vec::new();
+        let mut busy_at = started;
         loop {
             let mut busy = Vec::new();
             let mut full = Vec::new();
@@ -279,28 +286,43 @@ impl KeyPool {
                 last_status = Some(status);
             }
 
-            // Busy keys are retried after a growing pause, within the busy wait; keys at their
-            // cap are waited for until any slot frees, within the total wait
-            let elapsed = started.elapsed();
-            let left = self.waits.total.saturating_sub(elapsed);
-            let pause = Duration::from_secs((busy_rounds + 1).min(5) as u64);
-            let retry_busy = !busy.is_empty() && elapsed + pause <= self.waits.busy && pause <= left;
-            if !retry_busy {
-                busy.clear();
-            }
-            if (busy.is_empty() && full.is_empty()) || left.is_zero() {
-                let local = (last_status.is_none() && !full.is_empty()).then_some(Local::AllKeysFull);
-                return Err(Exhausted { last_status, local });
-            }
-            if retry_busy {
+            // Busy keys are retried after a growing pause, within the busy wait; keys at their cap
+            // are tried again as soon as a slot frees. All of it within the total wait, counted
+            // from the first try.
+            if !busy.is_empty() {
                 busy_rounds += 1;
-                tokio::time::sleep(pause).await;
-            } else {
-                // Only keys at their cap are left: wake when a slot frees (or look again shortly)
-                let _ = tokio::time::timeout(SLOT_POLL.min(left), self.slots.freed.notified()).await;
+                busy_at = Instant::now() + Duration::from_secs(busy_rounds.min(5) as u64);
+                waiting.extend(busy);
             }
-            // Try again in the keys' order, the busy and the full alike
-            to_try = keys.iter().filter(|k| busy.contains(k) || full.contains(k)).cloned().collect();
+            // Out of time for busy keys: they still count as keys that could have served
+            let busy_too_long = !waiting.is_empty() && busy_at > started + self.waits.busy;
+            if busy_too_long {
+                waiting.clear();
+            }
+            let deadline = started + self.waits.total;
+            if waiting.is_empty() && full.is_empty() {
+                return Err(Exhausted { last_status, local: None, busy: busy_too_long });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let local = (last_status.is_none() && !full.is_empty()).then_some(Local::AllKeysFull);
+                return Err(Exhausted { last_status, local, busy: true });
+            }
+            let wake = if waiting.is_empty() { deadline } else { busy_at.min(deadline) };
+            if full.is_empty() {
+                tokio::time::sleep_until(wake.into()).await;
+            } else {
+                // A freed slot wakes this early (or it looks again shortly, in case a release
+                // went unnoticed); busy keys still wait for their own time
+                let _ = tokio::time::timeout(SLOT_POLL.min(wake.saturating_duration_since(now)), self.slots.freed.notified()).await;
+            }
+            let now = Instant::now();
+            let retry_busy = !waiting.is_empty() && now >= busy_at;
+            // Try again in the keys' order: the keys at their cap, and the busy ones once due
+            to_try = keys.iter().filter(|k| full.contains(k) || (retry_busy && waiting.contains(k))).cloned().collect();
+            if retry_busy {
+                waiting.clear();
+            }
         }
     }
 }

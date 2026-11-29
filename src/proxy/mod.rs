@@ -267,6 +267,14 @@ async fn try_model(state: &AppState, user: &User, headers: &HeaderMap, body: &Va
                     fail(error, format!("upstream answered {status}"), Some(status))
                 }
                 Ok(resp) => Tried::Answered(pass_through(resp, None, slot, capture.take())),
+                Err(e) if group.is_some() && e.busy => {
+                    // The model's keys could serve but stayed busy for the whole wait. Another
+                    // model in the group isn't tried: a saturated provider means waiting, not
+                    // moving the load elsewhere. The client is told to retry shortly.
+                    let error = Error::api(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error",
+                        format!("Every key for {} stayed busy; try again shortly", entry.id));
+                    Tried::Answered(Err(error))
+                }
                 Err(e) => {
                     let reason = match (e.local, e.last_status) {
                         (Some(pool::Local::NoUsableKey), Some(code)) => format!("no usable key, none tried (last upstream status {code})"),

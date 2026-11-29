@@ -216,6 +216,7 @@ pub struct Relay {
     pub app: App,
     pub upstream: Upstream,
     pub admin: String,
+    pub path: std::path::PathBuf,
 }
 
 static DB_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -228,28 +229,39 @@ impl Relay {
         let path = std::env::temp_dir().join(format!("api-relay-test-{}-{}.db", std::process::id(), DB_SEQ.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-capture", path.display()));
-        let config = Config {
-            database_url: format!("sqlite:{}?mode=rwc", path.display()),
-            capture_database_url: format!("sqlite:{}-capture?mode=rwc", path.display()),
-            bind_addr: "unused".into(),
-            public_bind_addr: Some("unused".into()),
-            jwt_secret: Some("test-secret".into()),
-            lazycat: true,
-            cloudflared_path: None,
-            tunnel_log: None,
-            frpc_path: None,
-            frp_bind_addr: None,
-            // Short, so tests that wait for busy keys don't wait as long as the relay does
-            key_waits: Waits { busy: Duration::from_secs(4), total: Duration::from_secs(5) },
-        };
-        let app = App::new(&config).await;
+        let app = App::new(&config(&path)).await;
         let upstream = Upstream::start().await;
-        let mut relay = Relay { app, upstream, admin: String::new() };
+        let mut relay = Relay { app, upstream, admin: String::new(), path };
         let sso = relay.lan("GET", "/auth/sso", &[("x-hc-user-id", "yao"), ("x-hc-user-role", "ADMIN")], None).await;
         assert_eq!(sso.status, StatusCode::OK, "{}", sso.text);
         relay.admin = sso.json()["token"].as_str().unwrap().to_string();
         relay
     }
+
+    /// The relay restarted on the same database, as after an upgrade; the admin stays signed in.
+    pub async fn restart(&mut self) {
+        self.app = App::new(&config(&self.path)).await;
+    }
+}
+
+fn config(path: &std::path::Path) -> Config {
+    Config {
+        database_url: format!("sqlite:{}?mode=rwc", path.display()),
+        capture_database_url: format!("sqlite:{}-capture?mode=rwc", path.display()),
+        bind_addr: "unused".into(),
+        public_bind_addr: Some("unused".into()),
+        jwt_secret: Some("test-secret".into()),
+        lazycat: true,
+        cloudflared_path: None,
+        tunnel_log: None,
+        frpc_path: None,
+        frp_bind_addr: None,
+        // Short, so tests that wait for busy keys don't wait as long as the relay does
+        key_waits: Waits { busy: Duration::from_secs(4), total: Duration::from_secs(5) },
+    }
+}
+
+impl Relay {
 
     pub async fn send(&self, side: Side, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Resp {
         let router = match side {

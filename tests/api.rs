@@ -395,6 +395,21 @@ async fn a_capped_key_serves_its_cap_at_once_and_queues_the_rest() {
     assert!(waited >= std::time::Duration::from_secs(4) && waited < std::time::Duration::from_millis(5300), "{waited:?}");
     assert_eq!(r.upstream.seen("/v1/chat/completions").len(), 5);
 
+    // Asked for through a group, the same wait doesn't move on to the group's next model
+    let o = r.admin("POST", "/admin/providers", Some(json!({ "name": "o", "base_url": base, "user_agent": "t" }))).await.json();
+    r.admin("POST", &format!("/admin/keys/{}", o["id"]), Some(json!({ "api_key": "other" }))).await;
+    r.admin("POST", "/admin/catalog/refresh", None).await;
+    group(&r, "g", json!(["fake/slow", "o/m1"])).await;
+    let slow6 = r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "fake/slow6", "messages": [] })));
+    let late = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        r.public("POST", "/v1/chat/completions", &h, Some(json!({ "model": "g", "messages": [] }))).await
+    };
+    let (first, second) = tokio::join!(slow6, late);
+    assert_eq!((first.status, second.status), (StatusCode::OK, StatusCode::TOO_MANY_REQUESTS), "{}", second.text);
+    let auths: Vec<_> = r.upstream.seen("/v1/chat/completions").iter().map(|s| s.headers["authorization"].to_str().unwrap().to_string()).collect();
+    assert!(!auths.contains(&"Bearer other".to_string()), "o/m1 is never asked");
+
     // Every slot came back
     let keys = r.admin("GET", &format!("/admin/keys/{id}"), None).await.json();
     assert_eq!(keys[0]["status"]["in_flight"], 0);
@@ -416,6 +431,56 @@ async fn a_streamed_answer_that_breaks_off_gives_its_slot_back() {
     assert_eq!(r.upstream.seen("/v1/chat/completions").len(), 2, "the second went straight through");
     let keys = r.admin("GET", &format!("/admin/keys/{}", p["id"]), None).await.json();
     assert_eq!(keys[0]["status"]["in_flight"], 0);
+}
+
+#[tokio::test]
+async fn a_group_waits_for_a_busy_model_rather_than_move_on() {
+    let r = Relay::start().await;
+    r.provider("k", &["busyall"]).await;
+    r.provider("b", &["good"]).await;
+    group(&r, "auto", json!(["k/m1", "b/m2"])).await;
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    let started = std::time::Instant::now();
+    let resp = r.public("POST", "/v1/chat/completions", &[("authorization", &bearer(&key))], Some(json!({ "model": "auto", "messages": [] }))).await;
+    // Busy for the whole wait (4 s in tests): the client is told to retry, and b/m2 is never asked
+    assert_eq!((resp.status, resp.json()["error"]["type"].clone()), (StatusCode::TOO_MANY_REQUESTS, json!("rate_limit_error")), "{}", resp.text);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(3));
+    let auths: Vec<_> = r.upstream.seen("/v1/chat/completions").iter().map(|s| s.headers["authorization"].to_str().unwrap().to_string()).collect();
+    assert_eq!(auths, ["Bearer busyall"; 3]);
+}
+
+#[tokio::test]
+async fn the_model_list_survives_a_restart_with_the_upstream_unreachable() {
+    let mut r = Relay::start().await;
+    r.provider("fake", &["good"]).await;
+    let (_, key) = r.user("bob", "bobpassword1").await;
+    let auth = bearer(&key);
+    let listed_before = r.upstream.seen("/v1/models").len();
+    r.sql("UPDATE providers SET base_url = 'http://127.0.0.1:9/v1'").await;
+    r.restart().await;
+    // The refresh at start can't reach the upstream; the list saved before serves meanwhile
+    let mut ids = vec![];
+    for _ in 0..40 {
+        let list = r.public("GET", "/v1/models", &[("authorization", &auth)], None).await.json();
+        ids = list["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        if ids.contains(&"fake/m1".to_string()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ids.contains(&"fake/m1".to_string()) && ids.contains(&"fake/m2".to_string()), "{ids:?}");
+    // And a failed refresh is tried again within seconds, not at the usual ten minutes
+    let base = format!("{}/v1", r.upstream.base);
+    sqlx::query("UPDATE providers SET base_url = ?").bind(&base).execute(&r.app.state.db).await.unwrap();
+    let mut listed = listed_before;
+    for _ in 0..80 {
+        listed = r.upstream.seen("/v1/models").len();
+        if listed > listed_before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(listed > listed_before, "the list was fetched again");
 }
 
 #[tokio::test]

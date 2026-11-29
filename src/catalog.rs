@@ -8,6 +8,10 @@ use crate::{AppState, db::{self, providers::Provider}};
 const REFRESH_EVERY: Duration = Duration::from_secs(600);
 // A request for an unknown model refreshes the catalog, but not more often than this
 const MISS_REFRESH_AFTER: Duration = Duration::from_secs(30);
+// After a refresh where some provider's list couldn't be fetched, the next comes this soon,
+// doubling up to a minute: at start the network may not be up yet
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// One model a client can ask for, published as `<provider>/<upstream id>`.
 #[derive(Clone)]
@@ -89,27 +93,39 @@ impl Catalog {
     }
 
     /// Rebuild the catalog from every enabled provider's model list.
-    /// A provider whose list can't be fetched keeps the models it had before.
-    pub async fn refresh(&self, state: &AppState) {
+    /// A provider whose list can't be fetched keeps the models it had before — across restarts
+    /// too, as the last lists fetched are kept in the database. Says whether every list came.
+    pub async fn refresh(&self, state: &AppState) -> bool {
         let _guard = self.refreshing.lock().await;
-        self.rebuild(state).await;
+        self.rebuild(state).await
     }
 
-    async fn rebuild(&self, state: &AppState) {
-        let Ok(providers) = db::providers::list_enabled(&state.db).await else { return };
+    async fn rebuild(&self, state: &AppState) -> bool {
+        let Ok(providers) = db::providers::list_enabled(&state.db).await else { return false };
 
         let previous: HashMap<i64, Vec<Entry>> = self.entries().into_iter().fold(HashMap::new(), |mut m, e| {
             m.entry(e.provider_id).or_default().push(e);
             m
         });
+        // The lists last fetched, kept for a start when an upstream can't be reached
+        let mut saved: HashMap<i64, Vec<(String, Value)>> = db::settings::get(&state.db, db::settings::CATALOG)
+            .await.ok().flatten().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        let mut all_fetched = true;
 
         let mut entries = Vec::new();
         for p in &providers {
             let mut models: Vec<(String, Value)> = match fetch_models(state, p).await {
-                Some(listed) => listed,
-                None => previous.get(&p.id).map(|old| {
-                    old.iter().map(|e| (e.upstream_model.clone(), e.meta.clone())).collect()
-                }).unwrap_or_default(),
+                Some(listed) => {
+                    saved.insert(p.id, listed.clone());
+                    listed
+                }
+                None => {
+                    all_fetched = false;
+                    match previous.get(&p.id) {
+                        Some(old) => old.iter().map(|e| (e.upstream_model.clone(), e.meta.clone())).collect(),
+                        None => saved.get(&p.id).cloned().unwrap_or_default(),
+                    }
+                }
             };
             // The admin's list adds models the upstream doesn't list, and `id=context` declares a
             // context length the upstream doesn't report (or reports wrongly)
@@ -135,6 +151,11 @@ impl Catalog {
 
         *self.entries.write().unwrap() = entries;
         *self.refreshed_at.write().unwrap() = Some(Instant::now());
+        saved.retain(|id, _| providers.iter().any(|p| p.id == *id));
+        if let Ok(json) = serde_json::to_string(&saved) {
+            let _ = db::settings::set(&state.db, db::settings::CATALOG, &json).await;
+        }
+        all_fetched
     }
 }
 
@@ -187,9 +208,15 @@ pub fn valid_model_id(id: &str) -> bool {
 /// Keep the catalog fresh in the background.
 pub fn spawn_refresher(state: std::sync::Arc<AppState>) {
     tokio::spawn(async move {
+        let mut retry = RETRY_FIRST;
         loop {
-            state.catalog.refresh(&state).await;
-            tokio::time::sleep(REFRESH_EVERY).await;
+            if state.catalog.refresh(&state).await {
+                retry = RETRY_FIRST;
+                tokio::time::sleep(REFRESH_EVERY).await;
+            } else {
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(RETRY_MAX);
+            }
         }
     });
 }

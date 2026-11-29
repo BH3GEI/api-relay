@@ -48,7 +48,7 @@ async fn the_oldest_layout_is_brought_up_to_date() {
         let (version,): (i64,) = sqlx::query_as("PRAGMA user_version").fetch_one(&app.state.db).await.unwrap();
         assert_eq!(version, 4);
 
-        let relay = common::Relay { app, upstream: common::Upstream::start().await, admin: String::new() };
+        let relay = common::Relay { app, upstream: common::Upstream::start().await, admin: String::new(), path: path.clone() };
         let sso = relay.lan("GET", "/auth/sso", &[("x-hc-user-id", "yao"), ("x-hc-user-role", "ADMIN")], None).await;
         assert_eq!(sso.status, StatusCode::OK);
         let relay = common::Relay { admin: sso.json()["token"].as_str().unwrap().to_string(), ..relay };

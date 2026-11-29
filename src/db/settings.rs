@@ -10,6 +10,8 @@ pub const FRP: &str = "frp";
 pub const FRP_CERT: &str = "frp_certificate";
 /// Let's Encrypt account credentials
 pub const ACME_ACCOUNT: &str = "acme_account";
+/// Each provider's model list as last fetched, as JSON, for a start when an upstream is unreachable
+pub const CATALOG: &str = "catalog_models";
 const FORWARD_SECRET: &str = "frp_forward_secret";
 const JWT_SECRET: &str = "jwt_secret";
 
